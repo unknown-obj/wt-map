@@ -152,13 +152,41 @@ let view = { scale: 1, ox: 0, oy: 0 };
 let showBg = true, showGrid = true, flipY = false, follow = false, flipPitch = false, flipRoll = false;
 let bg = null, bgReady = false, bgLoaded = false, lastBgTry = 0;
 let zp = 1, lastPanel = '', lastFeed = '', maxDmgId = 0, lastZones = null;
-let failSince = 0, lastReload = 0, paused = false, pollMs = 100;
+let failSince = 0, lastReload = 0, paused = false, pollMs = 50;
 let lastInfoAt = 0, lastHudAt = 0, lastStateAt = 0, lastIndAt = 0;
 let st8 = null, ind8 = null, haveData = false, lastStat = '', demoOn = true, inBattle = false, linked = false, hasAtt = true;
 let smp = { p: 0, r: 0, h: 0, t: 0, a: 0, init: false, last: 0 };
+let indSeq = 0, seqSeen = -1;
+const trk = { p: [], r: [], h: [], ias: [], alt: [], ts: [] };
+const TRK_MAX = 6, TRK_EXTRA = 0.35;
+
+function pushTrk(p, r, h, ias, alt, t) {
+  trk.p.push(p); trk.r.push(r); trk.h.push(h);
+  trk.ias.push(ias); trk.alt.push(alt); trk.ts.push(t);
+  while (trk.ts.length > TRK_MAX) {
+    trk.p.shift(); trk.r.shift(); trk.h.shift();
+    trk.ias.shift(); trk.alt.shift(); trk.ts.shift();
+  }
+}
+function trkVal(arr, now, wrap) {
+  const n = trk.ts.length;
+  if (!n) return null;
+  if (n === 1) return arr[0];
+  const t1 = trk.ts[n - 2], t2 = trk.ts[n - 1];
+  const v1 = arr[n - 2], v2 = arr[n - 1];
+  const span = Math.max(1, t2 - t1);
+  let a = (now - t1) / span;
+  if (a > 1) a = Math.min(1 + TRK_EXTRA, a);
+  if (a < 0) a = 0;
+  let d = v2 - v1;
+  if (wrap) d = ((d + 540) % 360) - 180;
+  const out = v1 + d * a;
+  return wrap ? ((out % 360) + 360) % 360 : out;
+}
 const usbMode = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
 const forceOffline = new URLSearchParams(location.search).get('offline') === '1';
-let instMs = usbMode ? 50 : 100;   // USB 隧道走 20Hz，Wi-Fi 保持 10Hz
+let instMs = usbMode ? 40 : 50;   // USB 25Hz / Wi-Fi 20Hz
+pollMs = usbMode ? 40 : 50;       // 地图/雷达同频
 
 /* ---------------- 自适应缩放 ---------------- */
 function autoScale() {
@@ -1048,23 +1076,27 @@ function drawPFD() {
   if (flipPitch) pitch = -pitch;
   if (flipRoll) roll = -roll;
 
-  // 数据每 100ms 才来一次，但屏幕 60fps —— 这里做指数平滑，让指针连续运动而不是跳格
+  // 采样插值：数据 20~25 Hz，屏幕 60 fps
+  // 每个样本带时间戳入队，渲染时在最近两个样本间插值；迟到时最多外推 35% 间隔
   const nowMs = performance.now();
-  let dtm = smp.last ? (nowMs - smp.last) / 1000 : 0.016;
-  smp.last = nowMs;
-  if (dtm > 0.2) dtm = 0.016;
-  const kk2 = 1 - Math.exp(-dtm / 0.035);
-  if (!smp.init) { smp.p = pitch; smp.r = roll; smp.h = hdg; smp.init = true; }
-  smp.p += (pitch - smp.p) * kk2;
-  let dr2 = ((roll - smp.r + 540) % 360) - 180;
-  smp.r += dr2 * kk2;
-  let dh2 = ((hdg - smp.h + 540) % 360) - 180;
-  smp.h += dh2 * kk2;
-  pitch = smp.p; roll = smp.r; hdg = (smp.h % 360 + 360) % 360;
-  if (!smp.init2) { smp.t = ias; smp.a = alt; smp.init2 = true; }
-  else { smp.t += (ias - smp.t) * kk2; smp.a += (alt - smp.a) * kk2; }
-  ias = smp.t;
-  alt = smp.a;
+  if (indSeq !== seqSeen) {
+    seqSeen = indSeq;
+    pushTrk(pitch, roll, hdg, ias, alt, nowMs);
+  }
+  const useTrk = trk.ts.length >= 2 && !(demoOn && !haveData && !inBattle);
+  if (useTrk) {
+    const vp = trkVal(trk.p, nowMs, false);
+    const vr = trkVal(trk.r, nowMs, true);
+    const vh = trkVal(trk.h, nowMs, true);
+    const vi = trkVal(trk.ias, nowMs, false);
+    const va = trkVal(trk.alt, nowMs, false);
+    if (vp !== null) pitch = vp;
+    if (vr !== null) roll = vr;
+    if (vh !== null) hdg = vh;
+    if (vi !== null) ias = vi;
+    if (va !== null) alt = va;
+  }
+  smp.p = pitch; smp.r = roll; smp.h = hdg; smp.t = ias; smp.a = alt; smp.init = true;
 
   const tapeW = Math.max(44, Math.min(96, W * 0.26));
   const footH = Math.max(34, H * 0.075);
@@ -1294,19 +1326,26 @@ async function getJSON(url) {
   } finally { clearTimeout(t); }
 }
 
+let instNextAt = 0;
 async function instLoop() {
-  if (paused) { setTimeout(instLoop, 400); return; }
+  if (paused) { instNextAt = 0; setTimeout(instLoop, 400); return; }
+  if (!instNextAt) instNextAt = performance.now();
   await Promise.all([
     getJSON('/api/state').then(s => {
       if (s) { st8 = s; haveData = (s.valid === true && typeof s['IAS, km/h'] === 'number'); }
     }).catch(() => {}),
-    getJSON('/api/indicators').then(i => { if (i) ind8 = i; }).catch(() => {})
+    getJSON('/api/indicators').then(i => { if (i) { ind8 = i; indSeq++; } }).catch(() => {})
   ]);
-  setTimeout(instLoop, instMs);
+  instNextAt += instMs;
+  const waitI = instNextAt - performance.now();
+  if (waitI < -instMs * 2) instNextAt = performance.now();
+  setTimeout(instLoop, Math.max(0, waitI));
 }
 
+let pollNextAt = 0;
 async function poll() {
-  if (paused) { setTimeout(poll, 800); return; }
+  if (paused) { pollNextAt = 0; setTimeout(poll, 800); return; }
+  if (!pollNextAt) pollNextAt = performance.now();
   const now = Date.now();
   try {
     const obj = await getJSON('/api/map_obj.json');
@@ -1362,7 +1401,10 @@ async function poll() {
       location.reload();
     }
   }
-  setTimeout(poll, pollMs);
+  pollNextAt += pollMs;
+  const waitP = pollNextAt - performance.now();
+  if (waitP < -pollMs * 2) pollNextAt = performance.now();
+  setTimeout(poll, Math.max(0, waitP));
 }
 
 /* ---------------- 交互 ---------------- */
@@ -1398,8 +1440,8 @@ $('b-pflip').onclick = e => { flipPitch = !flipPitch; e.target.classList.toggle(
 $('b-rflip').onclick = e => { flipRoll = !flipRoll; e.target.classList.toggle('off', !flipRoll); };
 $('b-pause').onclick = e => { paused = !paused; e.target.classList.toggle('off', paused); };
 $('b-hz').onclick = e => {
-  pollMs = (pollMs === 100) ? 83 : (pollMs === 83 ? 200 : 100);
-  e.target.textContent = (pollMs === 83 ? '12Hz' : pollMs === 100 ? '10Hz' : '5Hz');
+  pollMs = (pollMs <= 50) ? 100 : (pollMs === 100 ? 200 : 50);
+  e.target.textContent = (pollMs === 50 ? '20Hz' : pollMs === 100 ? '10Hz' : '5Hz');
 };
 $('b-reset').onclick = fit;
 
